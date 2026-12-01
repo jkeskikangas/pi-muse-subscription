@@ -94,7 +94,7 @@ export class MuseSdkProvider {
 				ephemeral: t.tools.length === 0,
 			};
 
-			const attached = await this.attach(t, spec);
+			const attached = await this.attach(t, spec, options?.signal);
 			session = attached.session;
 			this.lastRoute = attached.route;
 			this.log(`route=${attached.route} session=${session.sessionId} prefix=${attached.prefix}/${t.messages.length}`);
@@ -156,7 +156,11 @@ export class MuseSdkProvider {
 	 * completed turn (resumed, or forked when that turn is not the session's last); a fresh session
 	 * whose first turn carries the earlier conversation as text; a fresh one.
 	 */
-	private async attach(t: Transcript, spec: Omit<HostSpec, "open">): Promise<{ session: MuseSession; prefix: number; route: Route; history?: string }> {
+	private async attach(t: Transcript, spec: Omit<HostSpec, "open">, signal?: AbortSignal): Promise<{ session: MuseSession; prefix: number; route: Route; history?: string }> {
+		const checkAborted = () => {
+			if (signal?.aborted) throw new Error("Request was aborted");
+		};
+		checkAborted();
 		const n = t.messages.length;
 		for (const s of this.sessions) {
 			if (s.dead || s.busy || s.spec.ephemeral !== spec.ephemeral || s.spec.systemPrompt !== t.systemPrompt || s.spec.toolsHash !== t.toolsHash || s.spec.cwd !== spec.cwd) continue;
@@ -183,35 +187,64 @@ export class MuseSdkProvider {
 
 		if (!spec.ephemeral) {
 			// Longest prefix ending in an assistant message whose Muse Code turn completed.
+			// Bound fallback attempts and skip a session once fork fails on it, so a corrupted or
+			// quarantined Muse session falls back to a fresh synthesized session instead of looping
+			// over hundreds of historical anchors.
+			const failedForks = new Set<string>();
+			const maxAttempts = 3;
+			let attempts = 0;
 			for (let k = n - 1; k >= 1; k--) {
+				checkAborted();
 				if (t.messages[k - 1].role !== "assistant") continue;
 				const a = this.opts.registry.get(t.chain[k]);
 				if (!a || a.cwd !== spec.cwd) continue;
+				const atTail = this.opts.registry.tail(a.sessionId) === a.turnId;
+				const route: Route = atTail ? "resume" : "fork";
+				if (route === "fork" && failedForks.has(a.sessionId)) continue;
 				// Another call is mid-response on that session; taking it over would end that call.
 				if (this.sessions.some((s) => s.busy && s.sessionId === a.sessionId)) continue;
 				// A live host on that session is stale by now; it must be gone before the session is reopened.
 				for (const s of this.sessions) if (s.sessionId === a.sessionId) this.drop(s);
 				await this.waitExited(a.sessionId);
-				const atTail = this.opts.registry.tail(a.sessionId) === a.turnId;
-				const route: Route = atTail ? "resume" : "fork";
+				checkAborted();
+				attempts += 1;
 				try {
 					const session = await this.open({ ...spec, open: atTail ? { kind: "resume", sessionId: a.sessionId } : { kind: "fork", sessionId: a.sessionId, turnId: a.turnId } }, t.chain[k], k);
+					if (signal?.aborted) {
+						this.drop(session);
+						throw new Error("Request was aborted");
+					}
 					return { session, prefix: k, route };
 				} catch (e) {
-					this.log(`${route} ${a.sessionId}@${a.turnId} failed (${errorText(e)}); trying a shorter prefix`);
+					if (signal?.aborted) throw e;
+					if (route === "fork") failedForks.add(a.sessionId);
+					this.log(`${route} ${a.sessionId}@${a.turnId} failed (${errorText(e)}); ${route === "fork" ? `skipping further forks on ${a.sessionId}` : "trying a shorter prefix"}`);
+					if (attempts >= maxAttempts) {
+						this.log(`giving up on anchor recovery after ${attempts} failed attempts; falling back to fresh session`);
+						break;
+					}
 				}
 			}
 		}
 
+		checkAborted();
 		let last = -1;
 		t.messages.forEach((m, i) => {
 			if (m.role === "assistant") last = i;
 		});
 		if (last >= 0) {
 			const session = await this.open({ ...spec, open: { kind: "fresh" } }, t.chain[last + 1], last + 1);
+			if (signal?.aborted) {
+				this.drop(session);
+				throw new Error("Request was aborted");
+			}
 			return { session, prefix: last + 1, route: "synth", history: historyText(t.messages.slice(0, last + 1)) };
 		}
 		const session = await this.open({ ...spec, open: { kind: "fresh" } }, t.chain[0], 0);
+		if (signal?.aborted) {
+			this.drop(session);
+			throw new Error("Request was aborted");
+		}
 		return { session, prefix: 0, route: "fresh" };
 	}
 

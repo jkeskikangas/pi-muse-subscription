@@ -3,12 +3,15 @@ import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
-import { normalizeContext, Type, type Message } from "@earendil-works/pi-ai";
+import { normalizeContext, Type, type Api, type Message, type Model } from "@earendil-works/pi-ai";
 import { AnchorRegistry } from "../src/anchors.ts";
 import { resolveConfig } from "../src/config.ts";
 import { historyText, piToolName, readTranscript, turnInput } from "../src/convert.ts";
 import { cleanEnv, hostSettings } from "../src/home.ts";
 import { museEffort, museModels } from "../src/models.ts";
+import type { HostSpec, MuseSession } from "../src/host.ts";
+import { API, MuseSdkProvider } from "../src/provider.ts";
+import { AsyncQueue } from "../src/util.ts";
 
 const user = (text: string): Message => ({ role: "user", content: text, timestamp: 1 });
 
@@ -126,5 +129,157 @@ describe("anchors", () => {
 		const again = new AnchorRegistry(file);
 		assert.deepEqual(again.get("k1"), { sessionId: "s", turnId: "t1", cwd: "/w" });
 		assert.equal(again.tail("s"), undefined);
+	});
+});
+
+function fakeSession(spec: HostSpec, sessionId = "fresh-s"): MuseSession {
+	let markExited!: () => void;
+	const exited = new Promise<void>((r) => {
+		markExited = r;
+	});
+	const events = new AsyncQueue<any>();
+	return {
+		spec,
+		sessionId,
+		model: spec.model,
+		chain: "",
+		count: 0,
+		awaiting: new Set(),
+		announced: new Set(),
+		dead: false,
+		busy: false,
+		lastUsed: Date.now(),
+		events,
+		exited,
+		stderr: "",
+		async startTurn() {
+			events.push({ type: "turn_started", turnId: "t-new" });
+			events.push({ type: "text_start", itemId: "i1" });
+			events.push({ type: "text_delta", itemId: "i1", delta: "ok" });
+			events.push({ type: "text_end", itemId: "i1", text: "ok" });
+			events.push({ type: "turn_completed", turnId: "t-new", terminal: "completed" });
+		},
+		async steer() {},
+		deliver() {},
+		async setModel(m) {
+			this.model = m;
+		},
+		async interrupt() {},
+		close() {
+			this.dead = true;
+			events.close();
+			markExited();
+		},
+	};
+}
+
+describe("provider attach recovery", () => {
+	const model = { ...museModels()[0], api: API, provider: "muse-sdk" } as Model<Api>;
+	const tool = { name: "read", description: "read", parameters: Type.Object({}) };
+	const asst = (text: string): Message => ({
+		role: "assistant",
+		content: [{ type: "text", text }],
+		api: model.api,
+		provider: model.provider,
+		model: model.id,
+		usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+		stopReason: "stop",
+		timestamp: 1,
+	});
+
+	it("skips remaining anchors on a session after fork fails and caps total attempts before synth", async () => {
+		const file = join(mkdtempSync(join(tmpdir(), "pi-muse-prov-")), "a.jsonl");
+		const registry = new AnchorRegistry(file);
+		const messages: Message[] = [];
+		for (let i = 0; i < 10; i++) {
+			messages.push(user(`q${i}`), asst(`a${i}`));
+		}
+		messages.push(user("q-now"));
+		const ctx = normalizeContext({ systemPrompt: "S", tools: [tool], messages });
+		const t = readTranscript(ctx);
+		// Register 10 anchors across 4 distinct sessions; latest session has 6 anchors, all with tail=null (fork).
+		for (let i = 0; i < 10; i++) {
+			const sid = i < 4 ? `old-s${i}` : "broken-s";
+			registry.put(t.chain[(i + 1) * 2], { sessionId: sid, turnId: `t${i}`, cwd: "/w" });
+		}
+		registry.openTurn("broken-s");
+
+		const opens: HostSpec["open"][] = [];
+		const provider = new MuseSdkProvider({
+			registry,
+			cwd: () => "/w",
+			async openSession(spec) {
+				opens.push(spec.open);
+				if (spec.open.kind !== "fresh") throw new Error("session.fork.materialization failed");
+				return fakeSession(spec);
+			},
+		});
+
+		const stream = provider.streamSimple(model, ctx);
+		const result = await stream.result();
+		assert.equal(result.stopReason, "stop");
+		assert.equal(provider.lastRoute, "synth");
+		// 1 fork on broken-s (skips its other 5 anchors), then at most 2 more anchor attempts (cap=3), then 1 fresh.
+		assert.equal(opens.filter((o) => o.kind !== "fresh").length, 3);
+		assert.equal(opens.filter((o) => o.kind === "fork" && o.sessionId === "broken-s").length, 1);
+		assert.equal(opens[opens.length - 1].kind, "fresh");
+		provider.shutdown();
+	});
+
+	it("still tries one fork on the same session when resume at tail fails", async () => {
+		const file = join(mkdtempSync(join(tmpdir(), "pi-muse-prov-")), "a.jsonl");
+		const registry = new AnchorRegistry(file);
+		const messages: Message[] = [user("q0"), asst("a0"), user("q1"), asst("a1"), user("q2")];
+		const ctx = normalizeContext({ systemPrompt: "S", tools: [tool], messages });
+		const t = readTranscript(ctx);
+		registry.put(t.chain[2], { sessionId: "s1", turnId: "t0", cwd: "/w" });
+		registry.put(t.chain[4], { sessionId: "s1", turnId: "t1", cwd: "/w" });
+
+		const opens: HostSpec["open"][] = [];
+		const provider = new MuseSdkProvider({
+			registry,
+			cwd: () => "/w",
+			async openSession(spec) {
+				opens.push(spec.open);
+				if (spec.open.kind === "resume") throw new Error("resume failed");
+				return fakeSession(spec, "s1-forked");
+			},
+		});
+
+		const result = await provider.streamSimple(model, ctx).result();
+		assert.equal(result.stopReason, "stop");
+		assert.equal(provider.lastRoute, "fork");
+		assert.deepEqual(opens, [
+			{ kind: "resume", sessionId: "s1" },
+			{ kind: "fork", sessionId: "s1", turnId: "t0" },
+		]);
+		provider.shutdown();
+	});
+
+	it("stops anchor recovery immediately when aborted", async () => {
+		const file = join(mkdtempSync(join(tmpdir(), "pi-muse-prov-")), "a.jsonl");
+		const registry = new AnchorRegistry(file);
+		const messages: Message[] = [user("q0"), asst("a0"), user("q1"), asst("a1"), user("q2")];
+		const ctx = normalizeContext({ systemPrompt: "S", tools: [tool], messages });
+		const t = readTranscript(ctx);
+		registry.put(t.chain[2], { sessionId: "s0", turnId: "t0", cwd: "/w" });
+		registry.put(t.chain[4], { sessionId: "s1", turnId: "t1", cwd: "/w" });
+
+		const ac = new AbortController();
+		const opens: HostSpec["open"][] = [];
+		const provider = new MuseSdkProvider({
+			registry,
+			cwd: () => "/w",
+			async openSession(spec) {
+				opens.push(spec.open);
+				ac.abort();
+				throw new Error("slow fork failed");
+			},
+		});
+
+		const result = await provider.streamSimple(model, ctx, { signal: ac.signal }).result();
+		assert.equal(result.stopReason, "aborted");
+		assert.equal(opens.length, 1);
+		provider.shutdown();
 	});
 });
